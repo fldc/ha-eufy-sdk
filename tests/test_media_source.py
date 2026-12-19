@@ -55,6 +55,7 @@ class FakeBridge:
     """The bridge's recording routes, answering what each test sets."""
 
     def __init__(self) -> None:
+        self.page = {"recordings": RECORDINGS}
         self.list_status = HTTPStatus.OK
         self.mp4_status = HTTPStatus.OK
         self.requests: list[str] = []
@@ -70,7 +71,7 @@ class FakeBridge:
         self.requests.append(str(request.rel_url))
         if self.list_status != HTTPStatus.OK:
             return web.json_response({"error": "nope"}, status=self.list_status)
-        return web.json_response({"recordings": RECORDINGS})
+        return web.json_response(self.page)
 
     async def _mp4(self, request: web.Request) -> web.Response:
         self.requests.append(str(request.rel_url))
@@ -183,6 +184,63 @@ class MediaSourceTests(unittest.IsolatedAsyncioTestCase):
             {child.media_content_type for child in folder.children}, {"video/mp4"}
         )
 
+    async def test_homebase2_page_and_playback_preserve_codec_and_date(self) -> None:
+        key = f"entry_a/{CAM}"
+        self.bridge.page = {
+            "archive": True,
+            "recordings": [
+                {"name": "h265_20260101235959", "cipherId": 2},
+                {"name": "h264_20260102143400", "cipherId": 7, "trigger": 4},
+                {"name": "20260102022400", "cipherId": 1},
+                {"name": "h266_20260102002400"},
+                {"name": "h264_20260102002400.dat"},
+            ],
+            "next": "20260101235959",
+        }
+        folder = await self.source.async_browse_media(self._item(key))
+        self.assertEqual(
+            [x.title for x in folder.children],
+            [
+                "2026-01-02 14:34:00 · Person",
+                "2026-01-02 02:24:00",
+                "2026-01-01 23:59:59",
+                "Older recordings",
+            ],
+        )
+        first, *_, older = folder.children
+        self.assertTrue(older.can_expand)
+        self.assertFalse(older.can_play)
+        self.assertEqual(first.identifier, f"{key}/7/h264_20260102143400")
+        play = await self.source.async_resolve_media(self._item(first.identifier))
+        self.assertNotIn("?", play.url)
+        resp = await self._get(play.url, {"Range": "bytes=0-9"})
+        self.assertEqual(resp.status, 206)
+        self.assertEqual(resp.body, MP4[:10])
+        self.assertEqual(
+            self.bridge.requests[-1],
+            f"/recording/{CAM}/h264_20260102143400.mp4?cipher=7",
+        )
+        self.bridge.page = {"recordings": [], "next": "20260101235959"}
+        page = await self.source.async_browse_media(self._item(older.identifier))
+        self.assertEqual(
+            self.bridge.requests[-1], f"/recordings/{CAM}?before=20260101235959"
+        )
+        self.assertEqual(page.identifier, older.identifier)
+        self.assertEqual(page.children, [])
+
+    async def test_homebase2_pages_without_matching_camera_and_invalid_cursor(
+        self,
+    ) -> None:
+        key = f"entry_a/{CAM}"
+        self.bridge.page = {"recordings": [], "next": "20260101120000"}
+        page = await self.source.async_browse_media(self._item(key))
+        self.assertEqual(page.children[0].identifier, f"{key}/20260101120000")
+        with self.assertRaises(BrowseError):
+            await self.source.async_browse_media(
+                self._item(f"{key}/20260101120000?other")
+            )
+        self.assertEqual(len(self.bridge.requests), 1)
+
     async def test_resolve_answers_the_views_path_without_a_query(self) -> None:
         played = await self.source.async_resolve_media(
             self._item(f"entry_a/{CAM}/3/20260101003000")
@@ -197,6 +255,8 @@ class MediaSourceTests(unittest.IsolatedAsyncioTestCase):
         for identifier in (
             f"entry_a/{CAM}/0/../../x",
             f"entry_a/{CAM}/0/2026",
+            f"entry_a/{CAM}/0/h264_20260101003000.dat",
+            f"entry_a/{CAM}/0/h263_20260101003000",
             f"entry_a/{SENSOR}/0/20260101003000",
             f"gone/{CAM}/0/20260101003000",
             f"entry_a/{CAM}",
@@ -209,7 +269,7 @@ class MediaSourceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_browse_errors_are_browse_errors(self) -> None:
         cases = [
-            (404, "no recordings stored on a HomeBase 3"),
+            (404, "no recordings stored on a supported HomeBase"),
             (502, "couldn't read Garden's recordings (HTTP 502)"),
         ]
         for status, message in cases:

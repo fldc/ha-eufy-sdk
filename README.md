@@ -86,13 +86,15 @@ bridge versions ignore the `mode` query and therefore use Default behaviour.
 
 ## Recordings
 
-**Media → eufy-sdk** has a folder per camera listing the recordings its HomeBase 3 holds for the
-current day, newest first, each named by its start time and trigger (Motion or Person). Every camera
-is listed; opening one that isn't on a HomeBase 3 says it has no stored recordings. Playing a
-recording downloads it from the station through the bridge, which takes a few seconds.
+Open **Media → eufy-sdk → camera**. HomeBase 2 (T8010) shows dated clips, newest first.
+Choose **Older recordings** to continue through the archive. A page covers up to 20 station
+events across all cameras and can have only the link to the next page. HomeBase 3 keeps its
+current-day listing. Playback downloads the selected clip through Home Assistant, not the browser
+directly contacting the station. A clip may no longer be readable if its video or key is gone.
 
-This requires the recordings API in
-[bridge PR #231](https://github.com/mega-yfue/ha-eufy-sdk-bridge/pull/231).
+For HomeBase 2, use the [matching bridge build](https://github.com/fldc/ha-eufy-sdk-bridge/tree/feat/homebase2-recordings)
+with the paged SDK. Replacing just the integration is not enough. H.265 playback depends on
+the player; the bridge remuxes video without transcoding it.
 
 ## Migrating from `fuatakgun/eufy_security`
 

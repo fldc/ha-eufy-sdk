@@ -1,7 +1,7 @@
 """
-Media source — a HomeBase 3 camera's stored recordings in the Media panel.
+Media source — HomeBase 2 and 3 recordings in the Media panel.
 
-The bridge lists a camera's recordings for the station's current day at
+The bridge lists a camera's recordings at
 `/recordings/<sn>` and downloads one by name as an mp4 at
 `/recording/<sn>/<name>.mp4`. The bridge listens on an address the browser can't
 reach, so playback goes through an authenticated view here that fetches the mp4
@@ -46,8 +46,9 @@ MIME_TYPE = "video/mp4"
 # The cipher id is part of the path, not a query: Home Assistant doesn't sign a
 # media URL that carries a query string, and an unsigned URL can't play.
 RECORDING_URL = "/api/eufy_sdk/recording/{entry_id}/{sn}/{cipher}/{name}.mp4"
-# A recording's name is the station-local `yyyyMMddHHmmss` stamp it is stored under.
-STAMP = re.compile(r"\d{14}")
+# A HomeBase 2 may store the codec as part of the name. A cursor is always bare.
+STAMP = re.compile(r"[0-9]{14}")
+RECORDING_NAME = re.compile(r"(?:h26[45]_)?([0-9]{14})")
 # HomeBase 3 `trigger_type` values.
 TRIGGERS = {2: "Motion", 4: "Person"}
 
@@ -85,20 +86,32 @@ def _bridge_url(entry: EufySdkConfigEntry, path: str) -> str:
     return f"http://{entry.data[CONF_HOST]}:{entry.data[CONF_PORT]}{path}"
 
 
-def _title(recording: dict[str, Any]) -> str:
+def _title(recording: dict[str, Any], *, archive: bool) -> str:
     """Name a recording by its local start time and trigger ("3:04:41 PM · Person")."""
     start = dt_util.parse_datetime(recording.get("start") or "")
-    label = (
-        dt_util.as_local(start).strftime("%I:%M:%S %p").lstrip("0")
-        if start
-        else recording["name"]
-    )
+    if archive:
+        # Some stations report a POSIX TZ rule, not a numeric offset. The
+        # filename still supplies a station-local wall clock, not a UTC time.
+        stamp = recording["name"][-14:]
+        if start:
+            label = dt_util.as_local(start).strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            label = (
+                f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]} "
+                f"{stamp[8:10]}:{stamp[10:12]}:{stamp[12:]}"
+            )
+    else:
+        label = (
+            dt_util.as_local(start).strftime("%I:%M:%S %p").lstrip("0")
+            if start
+            else recording["name"]
+        )
     trigger = TRIGGERS.get(recording.get("trigger"))
     return f"{label} · {trigger}" if trigger else label
 
 
 class EufySdkMediaSource(MediaSource):
-    """Each camera's recordings for today, from the station through the bridge."""
+    """Each camera's stored recordings, from the station through the bridge."""
 
     name = "eufy-sdk"
 
@@ -114,7 +127,7 @@ class EufySdkMediaSource(MediaSource):
             msg = f"Unknown recording: {item.identifier}"
             raise Unresolvable(msg)
         entry_id, sn, cipher, name = parts
-        if not (STAMP.fullmatch(name) and cipher.isdigit()):
+        if not (RECORDING_NAME.fullmatch(name) and cipher.isdigit()):
             msg = f"Unknown recording: {item.identifier}"
             raise Unresolvable(msg)
         entry = _loaded_entry(self.hass, entry_id)
@@ -129,6 +142,8 @@ class EufySdkMediaSource(MediaSource):
         if not item.identifier:
             return self._browse_root()
         parts = item.identifier.split("/")
+        if len(parts) == 3 and STAMP.fullmatch(parts[2]):  # noqa: PLR2004
+            return await self._browse_camera(*parts)
         if len(parts) != 2:  # noqa: PLR2004 - entry, camera
             msg = f"Unknown item: {item.identifier}"
             raise BrowseError(msg)
@@ -167,58 +182,81 @@ class EufySdkMediaSource(MediaSource):
             children_media_class=MediaClass.DIRECTORY,
         )
 
-    async def _browse_camera(self, entry_id: str, sn: str) -> BrowseMediaSource:
-        """List a camera's recordings for the station's current day, newest first."""
+    async def _browse_camera(
+        self, entry_id: str, sn: str, before: str | None = None
+    ) -> BrowseMediaSource:
+        """List one page, newest first, including a link to the next page if offered."""
         entry = _loaded_entry(self.hass, entry_id)
         camera = _cameras(entry).get(sn) if entry else None
         if entry is None or camera is None:
             msg = "The camera's bridge isn't loaded"
             raise BrowseError(msg)
         title = camera.get("name") or sn
+        page = await self._list_recordings(entry, sn, title, before)
         recordings = [
             rec
-            for rec in await self._list_recordings(entry, sn, title)
+            for rec in page["recordings"]
             if isinstance(rec, dict)
-            and STAMP.fullmatch(str(rec.get("name")))
+            and isinstance(rec.get("name"), str)
+            and RECORDING_NAME.fullmatch(rec["name"])
             and str(rec.get("cipherId") or 0).isdigit()
         ]
-        recordings.sort(key=lambda rec: rec["name"], reverse=True)
+        recordings.sort(key=lambda rec: rec["name"][-14:], reverse=True)
+        children = [
+            BrowseMediaSource(
+                domain=DOMAIN,
+                identifier=(
+                    f"{entry_id}/{sn}/{int(rec.get('cipherId') or 0)}/{rec['name']}"
+                ),
+                media_class=MediaClass.VIDEO,
+                media_content_type=MIME_TYPE,
+                title=_title(rec, archive=page.get("archive") is True),
+                can_play=True,
+                can_expand=False,
+            )
+            for rec in recordings
+        ]
+        cursor = page.get("next")
+        if (
+            isinstance(cursor, str)
+            and STAMP.fullmatch(cursor)
+            and (not before or cursor < before)
+        ):
+            children.append(
+                BrowseMediaSource(
+                    domain=DOMAIN,
+                    identifier=f"{entry_id}/{sn}/{cursor}",
+                    media_class=MediaClass.DIRECTORY,
+                    media_content_type=MediaType.VIDEO,
+                    title="Older recordings",
+                    can_play=False,
+                    can_expand=True,
+                )
+            )
         return BrowseMediaSource(
             domain=DOMAIN,
-            identifier=f"{entry_id}/{sn}",
+            identifier=f"{entry_id}/{sn}" + (f"/{before}" if before else ""),
             media_class=MediaClass.DIRECTORY,
             media_content_type=MediaType.VIDEO,
             title=title,
             can_play=False,
             can_expand=True,
-            children=[
-                BrowseMediaSource(
-                    domain=DOMAIN,
-                    identifier=(
-                        f"{entry_id}/{sn}/{int(rec.get('cipherId') or 0)}/{rec['name']}"
-                    ),
-                    media_class=MediaClass.VIDEO,
-                    media_content_type=MIME_TYPE,
-                    title=_title(rec),
-                    can_play=True,
-                    can_expand=False,
-                )
-                for rec in recordings
-            ],
+            children=children,
             children_media_class=MediaClass.VIDEO,
         )
 
     async def _list_recordings(
-        self, entry: EufySdkConfigEntry, sn: str, title: str
-    ) -> list[Any]:
+        self, entry: EufySdkConfigEntry, sn: str, title: str, before: str | None
+    ) -> dict[str, Any]:
         """GET the bridge's list for one camera; any failure is a BrowseError."""
         session = async_get_clientsession(self.hass)
+        path = f"/recordings/{sn}" + (f"?before={before}" if before else "")
         try:
             async with session.get(
-                _bridge_url(entry, f"/recordings/{sn}"), timeout=LIST_TIMEOUT
+                _bridge_url(entry, path), timeout=LIST_TIMEOUT
             ) as resp:
                 if resp.status == HTTPStatus.NOT_FOUND:
-                    msg = f"{title} has no recordings stored on a HomeBase 3"
+                    msg = f"{title} has no recordings stored on a supported HomeBase"
                     raise BrowseError(msg)
                 if resp.status != HTTPStatus.OK:
                     msg = (
@@ -234,7 +272,7 @@ class EufySdkMediaSource(MediaSource):
         if not isinstance(recordings, list):
             msg = f"The bridge answered {title}'s recordings without a list"
             raise BrowseError(msg)
-        return recordings
+        return body
 
 
 class EufySdkRecordingView(HomeAssistantView):
@@ -268,7 +306,7 @@ class EufySdkRecordingView(HomeAssistantView):
         name: str,
     ) -> web.Response:
         """Answer the recording, or the part of it the player asked for."""
-        if not (STAMP.fullmatch(name) and cipher.isdigit()):
+        if not (RECORDING_NAME.fullmatch(name) and cipher.isdigit()):
             return web.Response(status=HTTPStatus.BAD_REQUEST)
         entry = _loaded_entry(self.hass, entry_id)
         if entry is None or sn not in _cameras(entry):
