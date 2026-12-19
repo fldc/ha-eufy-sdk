@@ -86,13 +86,33 @@ bridge versions ignore the `mode` query and therefore use Default behaviour.
 
 ## Recordings
 
-**Media → eufy-sdk** has a folder per camera listing the recordings its HomeBase 3 holds for the
-current day, newest first, each named by its start time and trigger (Motion or Person). Every camera
-is listed; opening one that isn't on a HomeBase 3 says it has no stored recordings. Playing a
-recording downloads it from the station through the bridge, which takes a few seconds.
+Open **Media → eufy-sdk → camera**. HomeBase 2 (T8010) shows dated clips, newest first.
+When the bridge advertises a stored preview, Home Assistant signs a temporary link for that
+clip. The bridge reads the small JPEG on demand and caches it in memory. Missing previews do
+not prevent playback; browsing never opens a live stream or downloads videos.
+Choose **Older recordings** to continue through the archive. A page covers up to 20 station
+events across all cameras and can have only the link to the next page. HomeBase 3 keeps its
+current-day listing. Playback downloads the selected clip through Home Assistant, not the browser
+directly contacting the station. A clip may no longer be readable if its video or key is gone.
 
-This requires the recordings API in
-[bridge PR #231](https://github.com/mega-yfue/ha-eufy-sdk-bridge/pull/231).
+For an uncached clip requested from the start (no range or `Range: bytes=0-`), browsers
+other than Safari/iOS can start playback early. Home Assistant asks the bridge with
+`X-Eufy-Progressive: 1`, relays the fragmented MP4 as chunks arrive, and keeps the
+completed clip for later range requests. Safari/iOS, `HEAD`, and finite or non-zero range
+requests keep the whole-file path for compatibility. A bridge that doesn't support the
+header answers with the regular MP4 and playback still works.
+
+For H.264-prefixed HomeBase 2 clips, the Media browser on iPhone and iPad can instead
+start with the first independent segment. Home Assistant repackages the same progressive
+MP4 into a signed HLS event in memory, without transcoding or opening another station
+connection. The playlist starts at the beginning and grows until the recording ends.
+Up to four sessions are kept for at most 15 minutes after completion. Cached clips,
+external player targets, and systems without progressive support or PyAV use MP4.
+This changes only recording playback, not live camera streams.
+
+HomeBase 2 requires a [bridge](https://github.com/mega-yfue/ha-eufy-sdk-bridge) and SDK with
+recording-page support. Updating just the integration is not enough. H.265 playback depends on
+the player; the bridge remuxes video without transcoding it.
 
 ## Migrating from `fuatakgun/eufy_security`
 
